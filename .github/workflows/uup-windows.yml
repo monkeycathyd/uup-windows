@@ -122,12 +122,11 @@ jobs:
           git status --short
           git log -1 --format='%H %s'
 
-      - name: Run uupdump download and conversion
+      - name: Configure unattended conversion
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $false
-          # 仅修改本次 runner 工作区：让脚本立即开始并在完成后自动退出，避免等待键盘输入。
+          # 仅修改本次 runner 工作区：让转换立即开始并在完成后自动退出，避免等待键盘输入。
           $config = Get-Content -LiteralPath 'ConvertConfig.ini' -Raw
           $config = $config -replace '(?im)^\s*AutoStart\s*=\s*\d+', 'AutoStart=1'
           $config = $config -replace '(?im)^\s*AutoExit\s*=\s*\d+', 'AutoExit=1'
@@ -135,17 +134,28 @@ jobs:
           if ($config -notmatch '(?im)^\s*AutoStart\s*=') { $config = $config.TrimEnd() + [Environment]::NewLine + 'AutoStart=1' + [Environment]::NewLine }
           [IO.File]::WriteAllText((Join-Path $PWD 'ConvertConfig.ini'), $config, [Text.Encoding]::ASCII)
           Select-String -LiteralPath 'ConvertConfig.ini' -Pattern '^\s*(AutoStart|AutoExit|SkipISO|AddUpdates|Cleanup)\s*=' | ForEach-Object { Write-Host $_.Line }
-          # 脚本内部可能使用 pause；重定向 stdin 为空并设置 AutoExit=1，两层保证不挂起。
-          & cmd.exe /d /c 'call uup_download_windows.cmd < NUL > build.log 2>&1'
-          $rc = $LASTEXITCODE
-          Write-Host "uup_download_windows.cmd exit code: $rc"
+
+      - name: Run uupdump download and conversion
+        # Must be cmd: uupdump internally starts Windows PowerShell 5.1. Launching it from pwsh
+        # leaks PowerShell 7's PSModulePath and breaks Get-FileHash in get_aria2.ps1.
+        shell: cmd
+        run: |
+          call uup_download_windows.cmd < NUL > build.log 2>&1
+          set "UUP_RC=%ERRORLEVEL%"
+          if not "%UUP_RC%"=="0" (>>"%GITHUB_ENV%" echo UUP_CONVERSION_RC=%UUP_RC%)
+          exit /b %UUP_RC%
+
+      - name: Report conversion log
+        if: always()
+        shell: pwsh
+        run: |
+          Write-Host "uup_download_windows.cmd exit code: $env:UUP_CONVERSION_RC"
           if (Test-Path -LiteralPath 'build.log') {
             Write-Host '--- build.log (tail 250 lines) ---'
             Get-Content -LiteralPath 'build.log' -Tail 250
-          }
-          if ($rc -ne 0) {
-            Write-Host "::error title=UUP 转换命令失败::uup_download_windows.cmd 退出码 $rc，完整日志见 build.log 与本次运行的 artifact。"
-            exit $rc
+          } else { Write-Host 'build.log was not created.' }
+          if ($env:UUP_CONVERSION_RC -and $env:UUP_CONVERSION_RC -ne '0') {
+            Write-Host "::error title=UUP 转换命令失败::uup_download_windows.cmd 退出码 $env:UUP_CONVERSION_RC，完整日志见 build.log 与本次运行的 artifact。"
           }
 
       - name: Collect ISO, verify, compress and checksum
