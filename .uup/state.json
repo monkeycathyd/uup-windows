@@ -1,4 +1,6 @@
 {
+  "layout": "version-directory",
+  "directory": "Windows11_26H2_26340.10280",
   "build": "26340.10280",
   "name": "Windows11_26H2_26340.10280",
   "tag": "Windows11_26H2_26340.10280",
@@ -31,7 +33,5 @@
     "uup_download_linux.sh",
     "uup_download_macos.sh",
     "uup_download_windows.cmd"
-  ],
-  "layout": "version-directory",
-  "directory": "Windows11_26H2_26340.10280"
+  ]
 }
