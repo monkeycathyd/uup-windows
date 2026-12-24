@@ -263,7 +263,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
           $releaseDir = Join-Path $PWD 'release-assets'
-          $releaseTitle = "$env:TITLE（$env:YEAR_MONTH_CN更新）"
+          # 显式格式化，避免中文紧邻变量名时被 PowerShell 当作变量名的一部分。
+          $releaseTitle = '{0}（{1}更新）' -f $env:TITLE, $env:YEAR_MONTH_CN
           $files = @(Get-ChildItem -LiteralPath $releaseDir -File | Sort-Object Name | ForEach-Object { $_.FullName })
           if (-not ($files | Where-Object { $_ -match '\.7z(?:\.\d{3})?$' })) { Write-Host '::error title=缺少压缩资产::release-assets 中未找到 .7z 或 .7z.NNN 分卷。'; exit 1 }
           gh release view $env:TAG --json tagName *> $null
