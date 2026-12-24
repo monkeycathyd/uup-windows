@@ -1,7 +1,8 @@
 name: UUP Windows Builder
 
 # 用户把 uupdump 生成的 *_convert.zip 上传到仓库根目录后：
-#   1) prepare 校验并平铺到根目录，自动提交（commit message 含版本与年月）；
+#   1) prepare 校验并解压到根目录的版本文件夹（如 Windows11_26H2_26340.10280/），
+#      自动提交（commit message 含版本与年月）；
 #   2) build 在 Windows runner 上调用 uup_download_windows.cmd 下载并转换 ISO；
 #   3) 压缩为 1900 MiB 分卷并发布到同名 Release，同时上传日志 artifact。
 on:
@@ -23,7 +24,7 @@ concurrency:
 
 jobs:
   prepare:
-    name: Validate, flatten and commit
+    name: Validate, organize and commit
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
@@ -52,7 +53,7 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Flatten uupdump archive into repository root
+      - name: Extract uupdump archive into its version directory
         id: uup
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -60,9 +61,9 @@ jobs:
           set -euo pipefail
           python .uup/tools/prepare.py
 
-      - name: Commit flattened files and metadata
+      - name: Commit version directory and metadata
         id: commit
-        if: steps.uup.outputs.mode == 'upload'
+        if: steps.uup.outputs.mode == 'upload' || steps.uup.outputs.mode == 'migrate'
         env:
           COMMIT_MESSAGE: ${{ steps.uup.outputs.commit_message }}
         run: |
@@ -81,7 +82,7 @@ jobs:
   build:
     name: Build ISO and publish Release
     needs: prepare
-    if: needs.prepare.outputs.mode != 'noop'
+    if: needs.prepare.outputs.mode == 'upload' || needs.prepare.outputs.mode == 'rebuild'
     runs-on: windows-latest
     timeout-minutes: 360
     env:
@@ -99,25 +100,27 @@ jobs:
       TARGET_SHA: ${{ needs.prepare.outputs.commit_sha || github.sha }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      - name: Check out the flattened build configuration
+      - name: Check out the versioned build configuration
         uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare.outputs.commit_sha || github.sha }}
           fetch-depth: 1
 
-      - name: Verify flattened files are present
+      - name: Verify version directory and required files are present
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $buildDir = Join-Path $PWD $env:BUILD_NAME
           $required = @('ConvertConfig.ini', 'CustomAppsList.txt', 'uup_download_windows.cmd', 'files/get_aria2.ps1', 'files/converter_windows')
-          $missing = @($required | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })
+          $missing = @($required | Where-Object { -not (Test-Path -LiteralPath (Join-Path $buildDir $_) -PathType Leaf) })
           if ($missing.Count -gt 0) {
-            Write-Host "::error title=构建文件不完整::缺少: $($missing -join ', ')。请重新上传配置压缩包。"
+            Write-Host "::error title=构建文件不完整::版本目录 $env:BUILD_NAME 缺少: $($missing -join ', ')。请重新上传配置压缩包。"
             exit 1
           }
-          Write-Host "Building $env:BUILD_NAME from $env:SOURCE_ZIP on commit $env:TARGET_SHA"
-          Write-Host '--- ConvertConfig.ini ---'
-          Get-Content -LiteralPath 'ConvertConfig.ini'
+          Write-Host "Building $env:BUILD_NAME from version directory $env:BUILD_NAME/ (source archive: $env:SOURCE_ZIP) on commit $env:TARGET_SHA"
+          $configPath = Join-Path $buildDir 'ConvertConfig.ini'
+          Write-Host "--- $env:BUILD_NAME/ConvertConfig.ini ---"
+          Get-Content -LiteralPath $configPath
           Write-Host '--- Git status (metadata only) ---'
           git status --short
           git log -1 --format='%H %s'
@@ -127,18 +130,20 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           # 仅修改本次 runner 工作区：让转换立即开始并在完成后自动退出，避免等待键盘输入。
-          $config = Get-Content -LiteralPath 'ConvertConfig.ini' -Raw
+          $configPath = Join-Path (Join-Path $PWD $env:BUILD_NAME) 'ConvertConfig.ini'
+          $config = Get-Content -LiteralPath $configPath -Raw
           $config = $config -replace '(?im)^\s*AutoStart\s*=\s*\d+', 'AutoStart=1'
           $config = $config -replace '(?im)^\s*AutoExit\s*=\s*\d+', 'AutoExit=1'
           if ($config -notmatch '(?im)^\s*AutoExit\s*=') { $config = $config.TrimEnd() + [Environment]::NewLine + 'AutoExit=1' + [Environment]::NewLine }
           if ($config -notmatch '(?im)^\s*AutoStart\s*=') { $config = $config.TrimEnd() + [Environment]::NewLine + 'AutoStart=1' + [Environment]::NewLine }
-          [IO.File]::WriteAllText((Join-Path $PWD 'ConvertConfig.ini'), $config, [Text.Encoding]::ASCII)
-          Select-String -LiteralPath 'ConvertConfig.ini' -Pattern '^\s*(AutoStart|AutoExit|SkipISO|AddUpdates|Cleanup)\s*=' | ForEach-Object { Write-Host $_.Line }
+          [IO.File]::WriteAllText($configPath, $config, [Text.Encoding]::ASCII)
+          Select-String -LiteralPath $configPath -Pattern '^\s*(AutoStart|AutoExit|SkipISO|AddUpdates|Cleanup)\s*=' | ForEach-Object { Write-Host $_.Line }
 
       - name: Run uupdump download and conversion
         # Must be cmd: uupdump internally starts Windows PowerShell 5.1. Launching it from pwsh
         # leaks PowerShell 7's PSModulePath and breaks Get-FileHash in get_aria2.ps1.
         shell: cmd
+        working-directory: ${{ needs.prepare.outputs.build_name }}
         run: |
           call uup_download_windows.cmd < NUL > build.log 2>&1
           set "UUP_RC=%ERRORLEVEL%"
@@ -150,9 +155,10 @@ jobs:
         shell: pwsh
         run: |
           Write-Host "uup_download_windows.cmd exit code: $env:UUP_CONVERSION_RC"
-          if (Test-Path -LiteralPath 'build.log') {
-            Write-Host '--- build.log (tail 250 lines) ---'
-            Get-Content -LiteralPath 'build.log' -Tail 250
+          $log = Join-Path (Join-Path $PWD $env:BUILD_NAME) 'build.log'
+          if (Test-Path -LiteralPath $log) {
+            Write-Host "--- $env:BUILD_NAME/build.log (tail 250 lines) ---"
+            Get-Content -LiteralPath $log -Tail 250
           } else { Write-Host 'build.log was not created.' }
           if ($env:UUP_CONVERSION_RC -and $env:UUP_CONVERSION_RC -ne '0') {
             Write-Host "::error title=UUP 转换命令失败::uup_download_windows.cmd 退出码 $env:UUP_CONVERSION_RC，完整日志见 build.log 与本次运行的 artifact。"
@@ -293,9 +299,9 @@ jobs:
         with:
           name: uup-build-logs-${{ needs.prepare.outputs.build_name }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            build.log
-            build.stderr.log
-            aria2_download.log
+            ${{ needs.prepare.outputs.build_name }}/build.log
+            ${{ needs.prepare.outputs.build_name }}/build.stderr.log
+            ${{ needs.prepare.outputs.build_name }}/aria2_download.log
             release-notes.md
             .release-stage/ISO-SHA256SUMS.txt
             release-assets/SHA256SUMS.txt
