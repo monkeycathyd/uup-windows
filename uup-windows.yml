@@ -1,0 +1,294 @@
+name: UUP Windows Builder
+
+# 用户把 uupdump 生成的 *_convert.zip 上传到仓库根目录后：
+#   1) prepare 校验并平铺到根目录，自动提交（commit message 含版本与年月）；
+#   2) build 在 Windows runner 上调用 uup_download_windows.cmd 下载并转换 ISO；
+#   3) 压缩为 1900 MiB 分卷并发布到同名 Release，同时上传日志 artifact。
+on:
+  push:
+    branches: [main]
+    paths:
+      - '*.zip'
+      - '.uup/builds.json'
+      - '.uup/tools/prepare.py'
+      - '.github/workflows/uup-windows.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: uup-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Validate, flatten and commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      mode: ${{ steps.uup.outputs.mode }}
+      commit_sha: ${{ steps.commit.outputs.commit_sha }}
+      commit_message: ${{ steps.uup.outputs.commit_message }}
+      build: ${{ steps.uup.outputs.build }}
+      build_name: ${{ steps.uup.outputs.build_name }}
+      title: ${{ steps.uup.outputs.title }}
+      tag: ${{ steps.uup.outputs.tag }}
+      year_month: ${{ steps.uup.outputs.year_month }}
+      year_month_cn: ${{ steps.uup.outputs.year_month_cn }}
+      release_date: ${{ steps.uup.outputs.release_date }}
+      channel: ${{ steps.uup.outputs.channel }}
+      source_zip: ${{ steps.uup.outputs.source_zip }}
+      windows: ${{ steps.uup.outputs.windows }}
+      release: ${{ steps.uup.outputs.release }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Flatten uupdump archive into repository root
+        id: uup
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          python .uup/tools/prepare.py
+
+      - name: Commit flattened files and metadata
+        id: commit
+        if: steps.uup.outputs.mode == 'upload'
+        env:
+          COMMIT_MESSAGE: ${{ steps.uup.outputs.commit_message }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          if git diff --cached --quiet; then
+            echo '::error title=没有可提交的变更::压缩包内容与仓库当前状态完全一致。'
+            exit 1
+          fi
+          git commit -m "$COMMIT_MESSAGE"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+          echo "commit_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ISO and publish Release
+    needs: prepare
+    if: needs.prepare.outputs.mode != 'noop'
+    runs-on: windows-latest
+    timeout-minutes: 360
+    env:
+      BUILD: ${{ needs.prepare.outputs.build }}
+      BUILD_NAME: ${{ needs.prepare.outputs.build_name }}
+      TITLE: ${{ needs.prepare.outputs.title }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      YEAR_MONTH: ${{ needs.prepare.outputs.year_month }}
+      YEAR_MONTH_CN: ${{ needs.prepare.outputs.year_month_cn }}
+      RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
+      CHANNEL: ${{ needs.prepare.outputs.channel }}
+      SOURCE_ZIP: ${{ needs.prepare.outputs.source_zip }}
+      WINDOWS_PRODUCT: ${{ needs.prepare.outputs.windows }}
+      RELEASE_FAMILY: ${{ needs.prepare.outputs.release }}
+      TARGET_SHA: ${{ needs.prepare.outputs.commit_sha || github.sha }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Check out the flattened build configuration
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit_sha || github.sha }}
+          fetch-depth: 1
+
+      - name: Verify flattened files are present
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $required = @('ConvertConfig.ini', 'CustomAppsList.txt', 'uup_download_windows.cmd', 'files/get_aria2.ps1', 'files/converter_windows')
+          $missing = @($required | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })
+          if ($missing.Count -gt 0) {
+            Write-Host "::error title=构建文件不完整::缺少: $($missing -join ', ')。请重新上传配置压缩包。"
+            exit 1
+          }
+          Write-Host "Building $env:BUILD_NAME from $env:SOURCE_ZIP on commit $env:TARGET_SHA"
+          Write-Host '--- ConvertConfig.ini ---'
+          Get-Content -LiteralPath 'ConvertConfig.ini'
+          Write-Host '--- Git status (metadata only) ---'
+          git status --short
+          git log -1 --format='%H %s'
+
+      - name: Run uupdump download and conversion
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          # 仅修改本次 runner 工作区：让脚本立即开始并在完成后自动退出，避免等待键盘输入。
+          $config = Get-Content -LiteralPath 'ConvertConfig.ini' -Raw
+          $config = $config -replace '(?im)^\s*AutoStart\s*=\s*\d+', 'AutoStart=1'
+          $config = $config -replace '(?im)^\s*AutoExit\s*=\s*\d+', 'AutoExit=1'
+          if ($config -notmatch '(?im)^\s*AutoExit\s*=') { $config = $config.TrimEnd() + [Environment]::NewLine + 'AutoExit=1' + [Environment]::NewLine }
+          if ($config -notmatch '(?im)^\s*AutoStart\s*=') { $config = $config.TrimEnd() + [Environment]::NewLine + 'AutoStart=1' + [Environment]::NewLine }
+          [IO.File]::WriteAllText((Join-Path $PWD 'ConvertConfig.ini'), $config, [Text.Encoding]::ASCII)
+          Select-String -LiteralPath 'ConvertConfig.ini' -Pattern '^\s*(AutoStart|AutoExit|SkipISO|AddUpdates|Cleanup)\s*=' | ForEach-Object { Write-Host $_.Line }
+          # 脚本内部可能使用 pause；重定向 stdin 为空并设置 AutoExit=1，两层保证不挂起。
+          & cmd.exe /d /c 'call uup_download_windows.cmd < NUL > build.log 2>&1'
+          $rc = $LASTEXITCODE
+          Write-Host "uup_download_windows.cmd exit code: $rc"
+          if (Test-Path -LiteralPath 'build.log') {
+            Write-Host '--- build.log (tail 250 lines) ---'
+            Get-Content -LiteralPath 'build.log' -Tail 250
+          }
+          if ($rc -ne 0) {
+            Write-Host "::error title=UUP 转换命令失败::uup_download_windows.cmd 退出码 $rc，完整日志见 build.log 与本次运行的 artifact。"
+            exit $rc
+          }
+
+      - name: Collect ISO, verify, compress and checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+
+          # 1) 找到转换产物；即使脚本退出码为 0，没有 ISO 也视为失败。
+          $isos = @(Get-ChildItem -LiteralPath $PWD -Recurse -File -Filter '*.iso' | Where-Object { $_.FullName -notmatch '\\\.git\\' -and $_.Length -gt 0 })
+          if ($isos.Count -eq 0) {
+            Write-Host '::error title=未找到 ISO 产物::转换脚本已结束但没有生成非空 .iso 文件，请查看 build.log 与 artifact。'
+            exit 1
+          }
+
+          $stage = Join-Path $PWD '.release-stage'
+          $releaseDir = Join-Path $PWD 'release-assets'
+          foreach ($dir in @($stage, $releaseDir)) { if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force } }
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          New-Item -ItemType Directory -Path $releaseDir -Force | Out-Null
+
+          $isoSumLines = New-Object System.Collections.Generic.List[string]
+          foreach ($iso in $isos) {
+            $hash = (Get-FileHash -LiteralPath $iso.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $isoSumLines.Add("$hash  $($iso.Name)")
+            $dest = Join-Path $stage $iso.Name
+            Move-Item -LiteralPath $iso.FullName -Destination $dest -Force
+            Write-Host ("ISO: {0} ({1:N2} GiB) SHA256 {2}" -f $iso.Name, ($iso.Length / 1GB), $hash)
+          }
+          [IO.File]::WriteAllLines((Join-Path $stage 'ISO-SHA256SUMS.txt'), $isoSumLines, [Text.UTF8Encoding]::new($false))
+
+          # 2) 压缩为 1900 MiB 分卷；单个 Release 资产低于 GitHub 的 2 GiB 上限。
+          $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+          if (-not $sevenZip) { $sevenZip = 'C:\Program Files\7-Zip\7z.exe' }
+          if (-not (Test-Path -LiteralPath $sevenZip)) { Write-Host '::error title=缺少 7-Zip::未找到 7z.exe，无法创建分卷归档。'; exit 1 }
+          $archive = Join-Path $releaseDir ($env:BUILD_NAME + '.7z')
+          # 在暂存目录内打包，让 ISO 与 ISO 校验清单位于归档根目录；二者进入同一分卷集。
+          Push-Location -LiteralPath $stage
+          try {
+            & $sevenZip a -t7z -mx=5 -mmt=on -v1900m $archive '*.iso' 'ISO-SHA256SUMS.txt'
+            $zipExit = $LASTEXITCODE
+          } finally {
+            Pop-Location
+          }
+          if ($zipExit -ne 0) { Write-Host "::error title=7-Zip 压缩失败::退出码 $zipExit"; exit $zipExit }
+          $volumes = @(Get-ChildItem -LiteralPath $releaseDir -File | Where-Object { $_.Name -like ($env:BUILD_NAME + '.7z*') } | Sort-Object Name)
+          if ($volumes.Count -eq 0) { Write-Host '::error title=未生成压缩分卷::7z 未输出预期的 .7z.001 文件。'; exit 1 }
+          & $sevenZip l -slt $volumes[0].FullName | Select-String -Pattern '^Path = |^Size = ' | ForEach-Object { Write-Host $_.Line }
+          foreach ($volume in $volumes) { Write-Host ("PART: {0} ({1:N2} GiB)" -f $volume.Name, ($volume.Length / 1GB)) }
+
+          # 3) 校验和清单覆盖 Release 中的每个文件（本身除外）。
+          Copy-Item -LiteralPath (Join-Path $stage 'ISO-SHA256SUMS.txt') -Destination (Join-Path $releaseDir 'ISO-SHA256SUMS.txt') -Force
+          $toHash = @(Get-ChildItem -LiteralPath $releaseDir -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | Sort-Object Name)
+          $sumLines = New-Object System.Collections.Generic.List[string]
+          foreach ($file in $toHash) {
+            $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $sumLines.Add("$hash  $($file.Name)")
+            Write-Host ("ASSET: {0} ({1:N2} GiB)" -f $file.Name, ($file.Length / 1GB))
+          }
+          [IO.File]::WriteAllLines((Join-Path $releaseDir 'SHA256SUMS.txt'), $sumLines, [Text.UTF8Encoding]::new($false))
+
+      - name: Write release notes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $releaseDir = Join-Path $PWD 'release-assets'
+          $notes = New-Object System.Collections.Generic.List[string]
+          $notes.Add("# $env:TITLE")
+          $notes.Add('')
+          $notes.Add("**更新年月：** $env:YEAR_MONTH_CN（官方发布日期 $env:RELEASE_DATE）")
+          $notes.Add('')
+          $notes.Add("- Windows 产品：$env:WINDOWS_PRODUCT")
+          $notes.Add("- 大版本：$env:RELEASE_FAMILY")
+          $notes.Add("- 内部版本：$env:BUILD")
+          $notes.Add("- 通道：$env:CHANNEL")
+          $notes.Add("- 配置来源：$env:SOURCE_ZIP（uupdump.net）")
+          $notes.Add('- 构建工作流：GitHub Actions / uup-windows.yml')
+          $notes.Add('')
+          $notes.Add('## 下载与还原')
+          $notes.Add('')
+          $notes.Add('1. 下载本 Release 的**全部** .7z.001、.7z.002 … 分卷、ISO-SHA256SUMS.txt 以及 SHA256SUMS.txt 到同一目录。')
+          $notes.Add('2. 校验文件：Linux 运行 sha256sum -c SHA256SUMS.txt；Windows 可对照 SHA256SUMS.txt 使用 Get-FileHash -Algorithm SHA256。')
+          $notes.Add('3. 用 7-Zip 打开 .7z.001 并解压；分卷会自动合并。解压后得到 ISO 与 ISO-SHA256SUMS.txt，可再核对 ISO 的 SHA256。')
+          $notes.Add('')
+          $notes.Add('## 资产')
+          $notes.Add('')
+          $assets = @(Get-ChildItem -LiteralPath $releaseDir -File | Sort-Object Name)
+          foreach ($file in $assets) {
+            $notes.Add(("- {0} — {1:N2} GiB" -f $file.Name, ($file.Length / 1GB)))
+          }
+          $notes.Add('')
+          $notes.Add('> 二进制由 uupdump.net 配置与 Microsoft 更新服务器上的文件在 GitHub Actions 中现场生成；仅用于个人测试与学习，请遵守 Microsoft 软件许可条款。')
+          [IO.File]::WriteAllLines((Join-Path $PWD 'release-notes.md'), $notes, [Text.UTF8Encoding]::new($false))
+          Get-Content -LiteralPath 'release-notes.md'
+
+      - name: Publish or update GitHub Release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $releaseDir = Join-Path $PWD 'release-assets'
+          $releaseTitle = "$env:TITLE（$env:YEAR_MONTH_CN更新）"
+          $files = @(Get-ChildItem -LiteralPath $releaseDir -File | Sort-Object Name | ForEach-Object { $_.FullName })
+          if (-not ($files | Where-Object { $_ -match '\.7z(?:\.\d{3})?$' })) { Write-Host '::error title=缺少压缩资产::release-assets 中未找到 .7z 或 .7z.NNN 分卷。'; exit 1 }
+          gh release view $env:TAG --json tagName *> $null
+          $viewExit = $LASTEXITCODE
+          if ($viewExit -eq 0) {
+            # 重复运行同一构建时保持幂等：删除上次遗留、本次不再产出的旧资产，再覆盖上传。
+            $rawRelease = gh api "repos/{owner}/{repo}/releases/tags/$env:TAG"
+            if ($LASTEXITCODE -ne 0) { Write-Host "::error title=读取已有 Release 失败::退出码 $LASTEXITCODE"; exit $LASTEXITCODE }
+            $releaseInfo = (($rawRelease -join [Environment]::NewLine) | ConvertFrom-Json)
+            $wantedNames = @($files | ForEach-Object { Split-Path -Leaf $_ })
+            foreach ($asset in @($releaseInfo.assets)) {
+              if ($asset.name -and ($wantedNames -notcontains $asset.name)) {
+                gh api -X DELETE "repos/{owner}/{repo}/releases/assets/$($asset.id)"
+                if ($LASTEXITCODE -ne 0) { Write-Host "::error title=清理旧 Release 资产失败::$($asset.name)"; exit $LASTEXITCODE }
+                Write-Host "Removed stale asset: $($asset.name)"
+              }
+            }
+            Write-Host "Release $env:TAG already exists; uploading assets with --clobber"
+            gh release upload $env:TAG @files --clobber
+            if ($LASTEXITCODE -ne 0) { Write-Host "::error title=Release 资产上传失败::退出码 $LASTEXITCODE"; exit $LASTEXITCODE }
+            gh release edit $env:TAG --title $releaseTitle --notes-file release-notes.md
+            if ($LASTEXITCODE -ne 0) { Write-Host "::error title=Release 信息更新失败::退出码 $LASTEXITCODE"; exit $LASTEXITCODE }
+          } else {
+            gh release create $env:TAG @files --target $env:TARGET_SHA --title $releaseTitle --notes-file release-notes.md
+            if ($LASTEXITCODE -ne 0) { Write-Host "::error title=Release 创建失败::退出码 $LASTEXITCODE"; exit $LASTEXITCODE }
+          }
+          gh release view $env:TAG --json url,name,isDraft,assets --jq '{url: .url, name: .name, draft: .isDraft, assets: [.assets[].name]}'
+          Write-Host "::notice title=Release 已发布::$env:TAG"
+
+      - name: Upload build logs and checksums
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: uup-build-logs-${{ needs.prepare.outputs.build_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            build.log
+            build.stderr.log
+            aria2_download.log
+            release-notes.md
+            .release-stage/ISO-SHA256SUMS.txt
+            release-assets/SHA256SUMS.txt
+          if-no-files-found: ignore
+          include-hidden-files: true
+          retention-days: 14

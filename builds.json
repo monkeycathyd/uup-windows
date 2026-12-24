@@ -1,0 +1,11 @@
+{
+  "_comment": "每次出现新的内部版本号时，先在 builds 下登记命名信息；未登记的压缩包会被 prepare.py 拒绝，不会猜测版本名。releaseDate 取 Microsoft 官方发布该构建的日期（UTC），用于生成提交信息中的年月与 Release 标题。",
+  "builds": {
+    "26340.10280": {
+      "windows": "Windows11",
+      "release": "26H2",
+      "channel": "Experimental",
+      "releaseDate": "2026-12-16"
+    }
+  }
+}

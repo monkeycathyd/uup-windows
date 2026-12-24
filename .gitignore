@@ -1,0 +1,28 @@
+# Never ignore *.zip here: uupdump config archives are uploaded to the repository root
+# and the workflow must receive them. Large generated artifacts are kept out of git only.
+
+# UUP download/converter working directories and generated images
+/UUPs/
+*.iso
+*.iso.tmp
+
+# Release staging and split archives (published as Release assets, never committed)
+/release-assets/
+/.release-stage/
+*.7z
+*.7z.*
+
+# Build and tool logs
+build.log
+build.stderr.log
+aria2_download.log
+*.log
+
+# Python cache (prepare.py is stdlib-only; tests may create __pycache__)
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local scratch files
+*.part
+*.aria2
