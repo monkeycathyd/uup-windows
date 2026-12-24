@@ -132,11 +132,36 @@ chore(uup): 上传 Windows 11 26H2 26340.10280（2026年12月更新）
 
 ISO 通常超过 GitHub 单资产大小限制，因此 Release 里是同一归档的连续分卷（`.7z.001`、`.7z.002` …），另附 `ISO-SHA256SUMS.txt` 与 `SHA256SUMS.txt`。下载**全部**分卷到同一目录，校验后只打开 `.7z.001` 解压；7-Zip 会自动接续其余分卷。先核对分卷哈希，再核对解压得到的 ISO 哈希。
 
-## 部署与验证
+## 部署与已完成验证
 
-1. 在账号 `monkeycathyd` 下创建公开仓库 `uup-windows`，默认分支 `main`。
-2. 将本目录的 `.github/workflows/uup-windows.yml`、`.uup/builds.json`、`.uup/tools/prepare.py`、`tests/test_prepare.py`、`README.md`、`.gitignore` 放到各自路径并提交。仓库的 `Settings → Actions → General` 允许 Actions，工作流权限 `Read and write permissions`；YAML 已声明 `contents: write`，只需内置 `GITHUB_TOKEN`，无需 PAT。
-3. 上传示例 ZIP，或在没有根目录 ZIP 时手动运行工作流；新版首次运行会把旧版散落在根目录的受管配置一次性迁入版本目录并提交，此迁移运行不构建；接着手动运行或重新上传即构建。
-4. 在 Releases 确认 ISO 分卷与哈希；在 Actions 确认运行成功；在版本目录中确认被消费的 ZIP 不在提交树里。
+公开仓库 `monkeycathyd/uup-windows` 已部署，默认分支 `main`。不需要自建服务器、PAT 或自托管 runner。
 
-本地验证：`python -m unittest discover -s tests -v`（16 项；真实示例测试在找不到示例 ZIP 时自动跳过）。
+1. **仓库与权限**：已创建公开仓库并启用 Actions；`GITHUB_TOKEN` 仅通过工作流 `permissions: contents: write` 获取所需权限。
+2. **受管文件**：`.github/workflows/uup-windows.yml`（准备与构建两个 job）、`.uup/tools/prepare.py`（校验/解压/状态）、`.uup/builds.json`（版本映射）、`tests/test_prepare.py`（回归测试）、`.gitignore`（忽略构建缓存，保留上传 ZIP）。README 说明使用方法。
+3. **首次构建方式**：示例 ZIP 经 GitHub 网页上传到 `main`；这是 push 触发，不需手工运行 workflow。首次目录迁移属于一次性历史整理，之后的日常流程直接是“上传 ZIP → prepare → build”。
+4. **验证结果**：打开 [Actions 第 6 次运行](https://github.com/monkeycathyd/uup-windows/actions/runs/51514985572) 可查看两个 job 及每一步日志。
+
+| 验证项 | 实测结果（2026-12-24 UTC） |
+| --- | --- |
+| 上传触发 | 原始 ZIP 上传到 `main`（提交 `d6e5847be8ea`），自动触发 push 工作流。 |
+| 自动解压、平铺与提交描述 | prepare 成功；机器人提交 `f4b795a99cf7`：`chore(uup): 上传 Windows 11 26H2 26340.10280（2026年12月更新）`。根目录仅保留一个版本目录，源 ZIP 已消费，状态记录来源。 |
+| 后台编译 | build 从 `05:08:31Z` 到 `06:05:44Z`，全部步骤成功；仅下载转换步骤占 `05:08:40Z–05:48:16Z`。 |
+| Release 与下载 | 已发布非 draft、非 prerelease 的同名 Release；标题为 `Windows 11 26H2 26340.10280（2026年12月更新）`。 |
+| 构建日志 | 本次运行的 artifact `uup-build-logs-Windows11_26H2_26340.10280-51514985572-1` 已上传，保留 14 天。 |
+| 工作流修正 | 首次发布时 PowerShell 将标题末尾紧邻的中文误并入环境变量名，导致标题括号为空；已改用显式格式化（提交 `3f425bd3d1eb`），并纠正现有 Release 标题。只改发布标题的这次提交触发的第 7 次运行成功。 |
+
+本次 Release 的实际资产（均为 `uploaded` 状态）：
+
+| 资产 | 大小（字节） |
+| --- | ---: |
+| `Windows11_26H2_26340.10280.7z.001` | 1,992,294,400 |
+| `Windows11_26H2_26340.10280.7z.002` | 1,992,294,400 |
+| `Windows11_26H2_26340.10280.7z.003` | 1,992,294,400 |
+| `Windows11_26H2_26340.10280.7z.004` | 1,992,294,400 |
+| `Windows11_26H2_26340.10280.7z.005` | 1,524,200,915 |
+| `SHA256SUMS.txt` | 591 |
+| `ISO-SHA256SUMS.txt` | 147 |
+
+`SHA256SUMS.txt` 包含各分卷以及 `ISO-SHA256SUMS.txt` 的 SHA-256；后者记录从分卷解出的 ISO 文件名及哈希。GitHub API 返回的每个分卷摘要与清单逐项一致。
+
+本地验证：在 `uup-windows` 目录运行 `python -m unittest discover -s tests -v`，16 项通过，包含真实示例 ZIP、安全校验、包装目录剥离、替换、旧布局迁移与失败保护。真实示例测试在找不到示例 ZIP 时自动跳过；CI 准备阶段另有语法检查。
