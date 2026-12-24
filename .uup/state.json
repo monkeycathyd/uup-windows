@@ -1,0 +1,35 @@
+{
+  "build": "26340.10280",
+  "name": "Windows11_26H2_26340.10280",
+  "tag": "Windows11_26H2_26340.10280",
+  "title": "Windows 11 26H2 26340.10280",
+  "windows": "Windows11",
+  "release": "26H2",
+  "channel": "Experimental",
+  "releaseDate": "2026-12-16",
+  "yearMonth": "2026-12",
+  "yearMonthCn": "2026年12月",
+  "commitMessage": "chore(uup): 上传 Windows 11 26H2 26340.10280（2026年12月更新）",
+  "sourceZip": "26340.10280_amd64_zh-cn_professional_653a665f_convert.zip",
+  "sourceZipSha256": "ce346f346746ae72273e713017a798f440a6b9982bb924f44da325dbd1ca0d2d",
+  "source": {
+    "arch": "amd64",
+    "lang": "zh-cn",
+    "edition": "professional",
+    "id": "653a665f"
+  },
+  "prefixStripped": "",
+  "managedFiles": [
+    "ConvertConfig.ini",
+    "CustomAppsList.txt",
+    "files/convert_config_linux",
+    "files/convert_config_macos",
+    "files/converter_multi",
+    "files/converter_windows",
+    "files/get_aria2.ps1",
+    "readme.unix.md",
+    "uup_download_linux.sh",
+    "uup_download_macos.sh",
+    "uup_download_windows.cmd"
+  ]
+}
